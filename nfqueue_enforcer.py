@@ -1,133 +1,162 @@
-#!/usr/bin/env python3
-"""
-Net Hunter v5.0 NFQUEUE enforcement module.
-
-Default behaviour: monitor-only.
-Blocking requires explicit enforcement and an authorized target.
-"""
-
 import logging
+import threading
+
 from scapy.all import IP
 from netfilterqueue import NetfilterQueue
 
 
 class NFQueueEnforcer:
-
     def __init__(
         self,
         queue_num=5,
         enforce=False,
         confidence_threshold=0.90,
         blocked_destinations=None,
-        decision_callback=None
+        decision_callback=None,
+        packet_callback=None,
     ):
         self.queue_num = queue_num
         self.enforce = bool(enforce)
-        self.confidence_threshold = confidence_threshold
+        self.confidence_threshold = float(confidence_threshold)
         self.blocked_destinations = set(blocked_destinations or [])
         self.decision_callback = decision_callback
+        self.packet_callback = packet_callback
 
-        # Queue creation is deferred until start().
-        # This allows safe initialization and testing without root.
         self.nfqueue = None
         self.bound = False
-
+        self.ready = threading.Event()
+        self.lifecycle_lock = threading.Lock()
+        self.stopping = threading.Event()
         self.logger = logging.getLogger("NetHunter.NFQUEUE")
 
     def should_drop(self, packet):
-
-        # Enforcement must be explicitly enabled.
-        if not self.enforce:
-            return False
-
-        # No authorized targets means no blocking.
-        if not self.blocked_destinations:
-            return False
-
-        if self.decision_callback is None:
-            return False
+        if (
+            not self.enforce
+            or not self.blocked_destinations
+            or not self.decision_callback
+        ):
+            return False, None
 
         try:
             decision = self.decision_callback(packet)
 
             if not isinstance(decision, dict):
-                return False
+                return False, None
 
-            confidence = float(
-                decision.get("confidence_score", 0.0)
-            )
-
+            confidence = float(decision.get("confidence_score", 0))
             destination = decision.get("destination_ip")
 
+            authorized = destination in self.blocked_destinations
             return (
-                confidence >= self.confidence_threshold
-                and destination in self.blocked_destinations
+                authorized and confidence >= self.confidence_threshold,
+                decision,
             )
 
         except Exception:
-            self.logger.exception("Verdict evaluation failed")
-            return False
+            self.logger.exception("NFQUEUE decision failed; accepting packet")
+            return False, None
 
     def callback(self, nf_packet):
+        packet = None
+        decision = None
+        dropped = False
+        verdict_confirmed = False
 
         try:
-            raw_payload = nf_packet.get_payload()
-            packet = IP(raw_payload)
+            packet = IP(nf_packet.get_payload())
+            should_drop, decision = self.should_drop(packet)
 
-            if self.should_drop(packet):
-                nf_packet.drop()
-                self.logger.warning(
-                    "NFQUEUE DROP: %s -> %s",
-                    packet.src,
-                    packet.dst
-                )
-                return
-
-            nf_packet.accept()
+            if should_drop:
+                try:
+                    nf_packet.drop()
+                    dropped = True
+                    verdict_confirmed = True
+                    self.logger.warning(
+                        "NFQUEUE DROP: %s -> %s",
+                        packet.src,
+                        packet.dst,
+                    )
+                except Exception:
+                    self.logger.exception(
+                        "NF_DROP failed; attempting NF_ACCEPT"
+                    )
+                    nf_packet.accept()
+                    verdict_confirmed = True
+            else:
+                nf_packet.accept()
+                verdict_confirmed = True
 
         except Exception:
             self.logger.exception(
-                "Packet processing failed; accepting packet"
+                "NFQUEUE callback failed; attempting NF_ACCEPT"
             )
-
             try:
                 nf_packet.accept()
+                dropped = False
+                verdict_confirmed = True
             except Exception:
-                self.logger.exception(
-                    "Could not issue NF_ACCEPT"
-                )
+                self.logger.exception("Could not issue NFQUEUE ACCEPT")
 
+        finally:
+            if (
+                packet is not None
+                and self.packet_callback
+                and verdict_confirmed
+            ):
+                try:
+                    self.packet_callback(packet, decision, dropped)
+                except Exception:
+                    self.logger.exception(
+                        "NFQUEUE packet observer failed"
+                    )
     def start(self):
+        with self.lifecycle_lock:
+            if self.bound:
+                raise RuntimeError("NFQUEUE is already bound")
 
-        if self.bound:
-            raise RuntimeError("NFQUEUE is already bound")
-
-        if self.nfqueue is None:
+            self.stopping.clear()
             self.nfqueue = NetfilterQueue()
 
-        self.nfqueue.bind(
-            self.queue_num,
-            self.callback
-        )
+            try:
+                self.nfqueue.bind(self.queue_num, self.callback)
+                self.bound = True
+                self.ready.set()
 
-        self.bound = True
-
-        self.logger.info(
-            "NFQUEUE %s started; enforcement=%s",
-            self.queue_num,
-            self.enforce
-        )
+            except Exception:
+                self.ready.clear()
+                self.nfqueue = None
+                raise
 
         try:
-            self.nfqueue.run()
+            self.logger.info(
+                "NFQUEUE %s started; enforcement=%s",
+                self.queue_num,
+                self.enforce,
+            )
+
+            while not self.stopping.is_set():
+                with self.lifecycle_lock:
+                    if self.stopping.is_set() or not self.bound:
+                        break
+
+                    self.nfqueue.run(block=False)
+
+                self.stopping.wait(0.01)
 
         finally:
             self.stop()
 
     def stop(self):
+        self.stopping.set()
 
-        if self.bound:
-            self.nfqueue.unbind()
-            self.bound = False
-
-            self.logger.info("NFQUEUE unbound")
+        with self.lifecycle_lock:
+            if self.bound:
+                try:
+                    self.nfqueue.unbind()
+                    self.logger.info("NFQUEUE unbound")
+                finally:
+                    self.bound = False
+                    self.ready.clear()
+                    self.nfqueue = None
+            else:
+                self.ready.clear()

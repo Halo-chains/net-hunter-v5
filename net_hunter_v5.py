@@ -12,12 +12,15 @@ import threading
 import queue
 import statistics
 import signal
+import ipaddress
+import subprocess
 from datetime import datetime
 from urllib.parse import urlsplit
 
 from scapy.all import sniff, wrpcap, IP, TCP, UDP, DNSQR, Raw, get_if_addr
 from tls_stream import TLSStreamInspector
 from beacon_analyzer import BeaconAnalyzer
+from nfqueue_enforcer import NFQueueEnforcer
 
 try:
     from systemd.daemon import notify
@@ -99,9 +102,23 @@ def watchdog_worker():
 
         time.sleep(interval)
 
-        if running:
-            systemd_notify("WATCHDOG=1")
+        if not running:
+            break
 
+        # Detect unexpected NFQUEUE worker termination.
+        if (
+            nfqueue_active
+            and nfqueue_thread is not None
+            and not nfqueue_thread.is_alive()
+        ):
+            print(
+                "[!] NFQUEUE worker terminated unexpectedly. "
+                "Requesting service shutdown."
+            )
+            os.kill(os.getpid(), signal.SIGTERM)
+            return
+
+        systemd_notify("WATCHDOG=1")
 
 # ============================================================
 # Splunk HEC Configuration
@@ -119,6 +136,39 @@ SPLUNK_HEC_TOKEN = os.environ.get(
 
 SPLUNK_INDEX = "net_hunter"
 SPLUNK_SOURCETYPE = "net_hunter:alert"
+
+
+# Exclude the sensor's own Splunk HEC connection from TLS anomaly inspection.
+_hec_endpoint = urlsplit(SPLUNK_HEC_URL)
+SPLUNK_HEC_PORT = _hec_endpoint.port or (
+    443 if _hec_endpoint.scheme == "https" else 80
+)
+SPLUNK_HEC_IPS = set()
+
+if _hec_endpoint.hostname:
+    try:
+        for _result in socket.getaddrinfo(
+            _hec_endpoint.hostname,
+            SPLUNK_HEC_PORT,
+            type=socket.SOCK_STREAM
+        ):
+            SPLUNK_HEC_IPS.add(_result[4][0])
+    except OSError as exc:
+        print(f"[!] Could not resolve Splunk HEC endpoint: {exc}")
+
+
+def is_splunk_hec_packet(packet):
+    if not packet.haslayer(IP) or not packet.haslayer(TCP):
+        return False
+
+    ip = packet[IP]
+    tcp = packet[TCP]
+
+    return (
+        (ip.dst in SPLUNK_HEC_IPS and tcp.dport == SPLUNK_HEC_PORT)
+        or
+        (ip.src in SPLUNK_HEC_IPS and tcp.sport == SPLUNK_HEC_PORT)
+    )
 
 
 # ============================================================
@@ -140,6 +190,24 @@ c2_lock = threading.Lock()
 
 # TLS TCP stream reassembly and ClientHello inspection
 tls_inspector = TLSStreamInspector()
+
+# NFQUEUE enforcement is explicitly opt-in.
+NFQUEUE_ENABLED = os.environ.get("NET_HUNTER_ENFORCEMENT", "0") == "1"
+NFQUEUE_TARGETS = set()
+
+for _target in os.environ.get("NET_HUNTER_NFQUEUE_TARGETS", "").split(","):
+    _target = _target.strip()
+    if _target:
+        _address = ipaddress.ip_address(_target)
+        if _address.version != 4:
+            raise ValueError("NFQUEUE currently supports IPv4 targets only")
+        NFQUEUE_TARGETS.add(str(_address))
+
+nfqueue_active = False
+nfqueue_enforcer = None
+nfqueue_thread = None
+nfqueue_rules = []
+nfqueue_beacon_analyzer = None
 
 
 # ============================================================
@@ -653,14 +721,24 @@ def process_packet(packet):
         detect_cleartext(packet)
         detect_dns(packet)
         detect_http_uri(packet)
-        # Multi-feature C2 analysis (monitor-only).
-        c2_result = beacon_analyzer.observe(packet)
+        # Queued target traffic is analyzed by the dedicated NFQUEUE analyzer.
+        queued_target = (
+            nfqueue_active
+            and (
+                packet[IP].src in NFQUEUE_TARGETS
+                or packet[IP].dst in NFQUEUE_TARGETS
+            )
+        )
 
-        if c2_result:
-            create_alert("C2_MULTI_FEATURE", c2_result)
+        if not queued_target:
+            c2_result = beacon_analyzer.observe(packet)
 
-        # Reassemble TCP streams and inspect TLS ClientHello.
-        tls_inspector.inspect(packet, handle_tls_fingerprint)
+            if c2_result:
+                create_alert("C2_MULTI_FEATURE", c2_result)
+
+        # Do not inspect the sensor's own Splunk HEC TLS connection.
+        if not is_splunk_hec_packet(packet):
+            tls_inspector.inspect(packet, handle_tls_fingerprint)
 
 
 # ============================================================
@@ -806,6 +884,153 @@ def handle_sigterm(signum, frame):
     raise KeyboardInterrupt
 
 
+
+# ============================================================
+# NFQUEUE Enforcement
+# ============================================================
+
+def nfqueue_decision(packet):
+    return nfqueue_beacon_analyzer.observe(packet)
+
+
+def nfqueue_observer(packet, decision, dropped):
+    if not decision:
+        return
+
+    details = dict(decision)
+    details["enforcement_verdict"] = "DROP" if dropped else "ACCEPT"
+    create_alert("C2_MULTI_FEATURE", details)
+
+
+def install_nfqueue_rules():
+    global nfqueue_rules
+
+    rules = []
+
+    for target in sorted(NFQUEUE_TARGETS):
+        for protocol in ("tcp", "udp"):
+            rules.append([
+                "-I", "OUTPUT", "-p", protocol, "-d", target,
+                "-j", "NFQUEUE", "--queue-num", "5", "--queue-bypass"
+            ])
+            rules.append([
+                "-I", "INPUT", "-p", protocol, "-s", target,
+                "-j", "NFQUEUE", "--queue-num", "5", "--queue-bypass"
+            ])
+
+    try:
+        for rule in rules:
+            check = ["iptables", "-C"] + rule[1:]
+            result = subprocess.run(
+                check,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL
+            )
+
+            # Preserve rules that were already present.
+            # Only track rules inserted by this process.
+            if result.returncode == 0:
+                continue
+
+            subprocess.run(
+                ["iptables"] + rule,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True
+            )
+            nfqueue_rules.append(rule)
+
+    except Exception:
+        remove_nfqueue_rules()
+        raise
+
+
+def remove_nfqueue_rules():
+    global nfqueue_rules
+
+    for rule in reversed(nfqueue_rules):
+        delete_rule = ["iptables", "-D"] + rule[1:]
+
+        # Remove only one rule inserted by this process.
+        subprocess.run(
+            delete_rule,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+
+    nfqueue_rules = []
+
+
+def start_nfqueue_enforcement():
+    global nfqueue_enforcer
+    global nfqueue_thread
+    global nfqueue_beacon_analyzer
+    global nfqueue_active
+
+    if not NFQUEUE_ENABLED:
+        print("[*] NFQUEUE disabled: monitor-only mode.")
+        return
+
+    if not NFQUEUE_TARGETS:
+        raise RuntimeError(
+            "Enforcement requested but NET_HUNTER_NFQUEUE_TARGETS is empty."
+        )
+
+    if not LOCAL_IP or LOCAL_IP == "0.0.0.0":
+        raise RuntimeError("Cannot start NFQUEUE without a valid LOCAL_IP.")
+
+    nfqueue_beacon_analyzer = BeaconAnalyzer(local_ips={LOCAL_IP})
+
+    nfqueue_enforcer = NFQueueEnforcer(
+        queue_num=5,
+        enforce=True,
+        confidence_threshold=0.90,
+        blocked_destinations=NFQUEUE_TARGETS,
+        decision_callback=nfqueue_decision,
+        packet_callback=nfqueue_observer
+    )
+
+    nfqueue_thread = threading.Thread(
+        target=nfqueue_enforcer.start,
+        name="net-hunter-nfqueue",
+        daemon=True
+    )
+    nfqueue_thread.start()
+
+    if not nfqueue_enforcer.ready.wait(timeout=5):
+        nfqueue_enforcer.stop()
+        raise RuntimeError("NFQUEUE failed to bind within five seconds.")
+
+    try:
+        install_nfqueue_rules()
+        nfqueue_active = True
+    except Exception:
+        nfqueue_enforcer.stop()
+        nfqueue_thread.join(timeout=3)
+        raise
+
+    print(
+        "[+] NFQUEUE enforcement active for:",
+        ", ".join(sorted(NFQUEUE_TARGETS))
+    )
+
+
+def stop_nfqueue_enforcement():
+    global nfqueue_active
+
+    nfqueue_active = False
+
+    # Remove rules before unbinding the queue.
+    remove_nfqueue_rules()
+
+    if nfqueue_enforcer:
+        nfqueue_enforcer.stop()
+
+    if nfqueue_thread and nfqueue_thread.is_alive():
+        nfqueue_thread.join(timeout=3)
+
+
 # ============================================================
 # Main
 # ============================================================
@@ -866,10 +1091,12 @@ def main():
     print(f"[*] Local IP: {LOCAL_IP}")
     print("[+] Net Hunter v5.0 is now listening...")
 
-    # Notify systemd that startup is complete
-    systemd_notify("READY=1")
-
     try:
+
+        start_nfqueue_enforcement()
+
+        # Notify systemd only after optional NFQUEUE setup succeeds.
+        systemd_notify("READY=1")
 
         sniff(
             iface=INTERFACE,
@@ -889,6 +1116,7 @@ def main():
 
         systemd_notify("STOPPING=1")
 
+        stop_nfqueue_enforcement()
         running = False
 
         time.sleep(2)
