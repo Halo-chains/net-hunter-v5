@@ -1,0 +1,29 @@
+[Unit]
+Description=Net Hunter v5 Network Security Sensor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=root
+WorkingDirectory=/opt/net-hunter-v5
+EnvironmentFile=/etc/net_hunter/env
+ExecStart=/usr/bin/python3 /opt/net-hunter-v5/net_hunter_v5.py
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=30
+TimeoutStopSec=20
+KillSignal=SIGTERM
+WatchdogSec=60
+Environment=PYTHONUNBUFFERED=1
+Environment=NET_HUNTER_ENFORCEMENT=0
+LimitNOFILE=65536
+MemoryMax=512M
+CPUQuota=80%
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
